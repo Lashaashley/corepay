@@ -22,99 +22,130 @@ class BulkPayslipService
     public function __construct(PayslipService $payslipService, protected JubiPayEmailService $jubiPay)
     {
         $this->payslipService = $payslipService;
-    
+
+        Log::debug('[BulkPayslip] Constructing service');
         $this->loadEmailConfig();
         $this->loadCstructure();
+        Log::debug('[BulkPayslip] Service constructed OK');
     }
 
-    /**
-     * Load email configuration from database
-     */
     private function loadEmailConfig(): void
     {
+        Log::debug('[BulkPayslip] Loading email_config');
         $config = DB::table('email_config')->first();
-        
+
         if (!$config) {
+            Log::error('[BulkPayslip] email_config table is empty');
             throw new \Exception('Email configuration not found in database');
         }
-        
+
         $this->emailConfig = (array) $config;
+        Log::debug('[BulkPayslip] email_config loaded', ['keys' => array_keys($this->emailConfig)]);
     }
 
     private function loadCstructure(): void
     {
+        Log::debug('[BulkPayslip] Loading cstructure');
         $config2 = DB::table('cstructure')->first();
-        
+
         if (!$config2) {
-            throw new \Exception('Email configuration not found in database');
+            Log::error('[BulkPayslip] cstructure table is empty');
+            throw new \Exception('Company structure (cstructure) not found in database');
         }
-        
+
         $this->companydetails = (array) $config2;
+        Log::debug('[BulkPayslip] cstructure loaded', ['keys' => array_keys($this->companydetails)]);
     }
 
-    /**
-     * Set the save path for PDFs
-     */
     public function setSavePath(string $path): void
     {
         $this->savePath = rtrim($path, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
-        
+        Log::info('[BulkPayslip] Save path set', ['path' => $this->savePath]);
+
         if (!is_dir($this->savePath)) {
-            mkdir($this->savePath, 0755, true);
+            Log::debug('[BulkPayslip] Creating save path directory');
+            if (!mkdir($this->savePath, 0755, true) && !is_dir($this->savePath)) {
+                Log::error('[BulkPayslip] Failed to create save path', ['path' => $this->savePath]);
+                throw new \RuntimeException("Cannot create save path: {$this->savePath}");
+            }
+        }
+
+        if (!is_writable($this->savePath)) {
+            Log::error('[BulkPayslip] Save path is not writable', ['path' => $this->savePath]);
+            throw new \RuntimeException("Save path not writable: {$this->savePath}");
         }
     }
 
-    /**
-     * Get all distinct WorkNos for a period
-     */
     public function getEmployeesForPeriod(string $month, string $year): array
     {
-        return Payhouse::where('month', $month)
+        Log::debug('[BulkPayslip] Fetching employees for period', compact('month', 'year'));
+
+        $workNos = Payhouse::where('month', $month)
             ->where('year', $year)
             ->distinct()
             ->pluck('WorkNo')
             ->toArray();
+
+        Log::info('[BulkPayslip] Employees fetched', [
+            'month' => $month,
+            'year'  => $year,
+            'count' => count($workNos),
+            'sample' => array_slice($workNos, 0, 5),
+        ]);
+
+        return $workNos;
     }
 
-    /**
-     * Generate bulk payslips with optional email sending
-     */
     public function generateBulkPayslips(string $month, string $year, ?string $jobId = null, bool $sendEmail = false, ?int $userId = null): array
     {
         set_time_limit(0);
         $userId = session('user_id') ?? Auth::id();
 
+        $startedAt = microtime(true);
+
+        Log::info('[BulkPayslip] === Bulk generation START ===', [
+            'month'     => $month,
+            'year'      => $year,
+            'jobId'     => $jobId,
+            'sendEmail' => $sendEmail,
+            'userId'    => $userId,
+            'savePath'  => $this->savePath,
+        ]);
+
+        if (!$this->savePath) {
+            Log::error('[BulkPayslip] savePath not set — call setSavePath() first');
+            throw new \RuntimeException('Save path has not been set on BulkPayslipService.');
+        }
+
         $workNos = $this->getEmployeesForPeriod($month, $year);
         $total = count($workNos);
 
+        if ($total === 0) {
+            Log::warning('[BulkPayslip] No employees found for period', compact('month', 'year'));
+            return [
+                'total' => 0, 'success' => 0, 'failed' => 0,
+                'emailed' => 0, 'email_failed' => 0,
+                'files' => [], 'errors' => [], 'email_errors' => [],
+            ];
+        }
+
         if ($jobId) {
             cache()->put("bulk_payslip_progress_{$jobId}", [
-                'progress' => 0,
-                'processed' => 0,
-                'total' => $total,
-                'success' => 0,
-                'failed' => 0,
-                'emailed' => 0,
-                'email_failed' => 0,
+                'progress' => 0, 'processed' => 0, 'total' => $total,
+                'success' => 0, 'failed' => 0, 'emailed' => 0, 'email_failed' => 0,
                 'current_employee' => null,
-                'message' => "Starting bulk payslip generation..."
+                'message' => "Starting bulk payslip generation...",
             ], now()->addHours(1));
         }
 
         $results = [
-            'total' => $total,
-            'success' => 0,
-            'failed' => 0,
-            'emailed' => 0,
-            'email_failed' => 0,
-            'files' => [],
-            'errors' => [],
-            'email_errors' => []
+            'total' => $total, 'success' => 0, 'failed' => 0,
+            'emailed' => 0, 'email_failed' => 0,
+            'files' => [], 'errors' => [], 'email_errors' => [],
         ];
 
-        Log::info("Starting bulk payslip generation for {$month} {$year}. Total: {$total}, Send Email: " . ($sendEmail ? 'Yes' : 'No'));
-
-        logAuditTrail(
+        try {
+            logAuditTrail(
                 $userId,
                 'OTHER',
                 'payslip_generation',
@@ -122,96 +153,158 @@ class BulkPayslipService
                 null,
                 null,
                 [
-                    'action' => 'bulk_payslip_generation',
-                    'month' => $month,
-                    'year' => $year,
-                    'sendemail' => $sendEmail ? 'Yes' : 'No',
-                    'tatal_count' => $total
+                    'action'      => 'bulk_payslip_generation',
+                    'month'       => $month,
+                    'year'        => $year,
+                    'sendemail'   => $sendEmail ? 'Yes' : 'No',
+                    'tatal_count' => $total, // keep original key for compat
                 ]
             );
+            Log::debug('[BulkPayslip] Audit trail written');
+        } catch (\Throwable $e) {
+            Log::error('[BulkPayslip] Audit trail failed: ' . $e->getMessage());
+        }
 
         $processed = 0;
 
-        foreach ($workNos as $workNo) {
+        foreach ($workNos as $index => $workNo) {
+            $empStartedAt = microtime(true);
+
+            Log::info('[BulkPayslip] Processing employee', [
+                'n'       => ($index + 1) . "/{$total}",
+                'workNo'  => $workNo,
+            ]);
+
             try {
-                // Generate payslip
                 $payslipData = $this->generateSinglePayslip($workNo, $month, $year, $sendEmail);
-                
+
                 $results['success']++;
                 $results['files'][] = [
-                    'workno' => $workNo,
+                    'workno'   => $workNo,
                     'filename' => basename($payslipData['filepath']),
-                    'path' => $payslipData['filepath'],
-                    'email' => $payslipData['email'] ?? null,
-                    'emailed' => $payslipData['emailed'] ?? false
+                    'path'     => $payslipData['filepath'],
+                    'email'    => $payslipData['email'] ?? null,
+                    'emailed'  => $payslipData['emailed'] ?? false,
                 ];
 
-                // Send email if requested
-                if ($sendEmail && $payslipData['can_email']) {
-                    try {
-                        $this->sendPayslipEmail(
-                            $payslipData['email'],
-                            $payslipData['employee_name'],
-                            $payslipData['protected_filepath'],
-                            $payslipData['filename'],
-                            $month,
-                            $year
-                        );
-                        
-                        $results['emailed']++;
-                        $results['files'][count($results['files']) - 1]['emailed'] = true;
-                        
-                    } catch (\Exception $e) {
-                        $results['email_failed']++;
-                        $results['email_errors'][] = [
-                            'workno' => $workNo,
-                            'email' => $payslipData['email'],
-                            'error' => $e->getMessage()
-                        ];
-                        Log::error("Email failed for {$workNo} ({$payslipData['email']}): {$e->getMessage()}");
+                Log::info('[BulkPayslip] Payslip generated', [
+                    'workNo'   => $workNo,
+                    'file'     => $payslipData['filepath'],
+                    'canEmail' => $payslipData['can_email'] ? 'yes' : 'no',
+                    'ms'       => round((microtime(true) - $empStartedAt) * 1000),
+                ]);
+
+                if ($sendEmail) {
+                    if (!$payslipData['can_email']) {
+                        Log::warning('[BulkPayslip] Skipping email — missing email or KRA PIN', [
+                            'workNo'     => $workNo,
+                            'hasEmail'   => !empty($payslipData['email']),
+                            'hasKraPin'  => !empty($payslipData['protected_filepath'] ?? null),
+                            'email'      => $payslipData['email'] ?? null,
+                        ]);
+                    } else {
+                        try {
+                            $emailStart = microtime(true);
+                            $this->sendPayslipEmail(
+                                $payslipData['email'],
+                                $payslipData['employee_name'],
+                                $payslipData['protected_filepath'],
+                                $payslipData['filename'],
+                                $month,
+                                $year
+                            );
+
+                            $results['emailed']++;
+                            $results['files'][count($results['files']) - 1]['emailed'] = true;
+
+                            Log::info('[BulkPayslip] Email sent', [
+                                'workNo' => $workNo,
+                                'to'     => $payslipData['email'],
+                                'ms'     => round((microtime(true) - $emailStart) * 1000),
+                            ]);
+                        } catch (\Throwable $e) {
+                            $results['email_failed']++;
+                            $results['email_errors'][] = [
+                                'workno' => $workNo,
+                                'email'  => $payslipData['email'] ?? null,
+                                'error'  => $e->getMessage(),
+                            ];
+                            Log::error('[BulkPayslip] Email FAILED', [
+                                'workNo' => $workNo,
+                                'email'  => $payslipData['email'] ?? null,
+                                'error'  => $e->getMessage(),
+                            ]);
+                        }
                     }
                 }
-
-            } catch (\Exception $e) {
+            } catch (\Throwable $e) {
                 $results['failed']++;
                 $results['errors'][] = [
                     'workno' => $workNo,
-                    'error' => $e->getMessage()
+                    'error'  => $e->getMessage(),
                 ];
-                Log::error("Payslip generation failed for {$workNo}: {$e->getMessage()}");
+                Log::error('[BulkPayslip] Payslip generation FAILED', [
+                    'workNo' => $workNo,
+                    'error'  => $e->getMessage(),
+                    'file'   => $e->getFile(),
+                    'line'   => $e->getLine(),
+                ]);
             }
 
             $processed++;
 
-            // Update progress
             if ($jobId) {
-                $percent = min(99, round(($processed / $total) * 100));
-
+                $percent = min(99, (int) round(($processed / $total) * 100));
                 cache()->put("bulk_payslip_progress_{$jobId}", [
-                    'progress' => $percent,
-                    'processed' => $processed,
-                    'total' => $total,
-                    'success' => $results['success'],
-                    'failed' => $results['failed'],
-                    'emailed' => $results['emailed'],
-                    'email_failed' => $results['email_failed'],
+                    'progress'         => $percent,
+                    'processed'        => $processed,
+                    'total'            => $total,
+                    'success'          => $results['success'],
+                    'failed'           => $results['failed'],
+                    'emailed'          => $results['emailed'],
+                    'email_failed'     => $results['email_failed'],
                     'current_employee' => $workNo,
-                    'message' => "Processing {$processed} / {$total}" . ($sendEmail ? " (Emailing)" : "")
+                    'message'          => "Processing {$processed} / {$total}" . ($sendEmail ? ' (Emailing)' : ''),
                 ], now()->addHours(1));
             }
+
+            Log::debug('[BulkPayslip] Progress', [
+                'processed' => $processed,
+                'total'     => $total,
+                'success'   => $results['success'],
+                'failed'    => $results['failed'],
+                'emailed'   => $results['emailed'],
+            ]);
         }
 
-        Log::info("Generation complete. Success: {$results['success']}, Failed: {$results['failed']}, Emailed: {$results['emailed']}, Email Failed: {$results['email_failed']}");
+        $durationMs = round((microtime(true) - $startedAt) * 1000);
+
+        Log::info('[BulkPayslip] === Bulk generation COMPLETE ===', [
+            'total'        => $total,
+            'success'      => $results['success'],
+            'failed'       => $results['failed'],
+            'emailed'      => $results['emailed'],
+            'email_failed' => $results['email_failed'],
+            'duration_ms'  => $durationMs,
+        ]);
+
+        if (!empty($results['errors'])) {
+            Log::warning('[BulkPayslip] Generation errors summary', ['errors' => $results['errors']]);
+        }
+        if (!empty($results['email_errors'])) {
+            Log::warning('[BulkPayslip] Email errors summary', ['errors' => $results['email_errors']]);
+        }
 
         return $results;
     }
 
-    /**
-     * Generate single payslip with password protection
-     */
     private function generateSinglePayslip(string $workNo, string $month, string $year, bool $needsProtection = false): array
     {
-        // Get employee details with email and KRA PIN
+        Log::debug('[BulkPayslip] generateSinglePayslip START', [
+            'workNo' => $workNo, 'month' => $month, 'year' => $year,
+            'needsProtection' => $needsProtection,
+        ]);
+
         $employee = Agents::where('emp_id', $workNo)
             ->leftJoin('registration', 'tblemployees.emp_id', '=', 'registration.empid')
             ->select(
@@ -222,55 +315,121 @@ class BulkPayslipService
             ->first();
 
         if (!$employee) {
+            Log::warning('[BulkPayslip] Employee not found', ['workNo' => $workNo]);
             throw new \Exception("Employee {$workNo} not found");
         }
+
+        Log::debug('[BulkPayslip] Employee loaded', [
+            'workNo'    => $workNo,
+            'name'      => $employee->fullname,
+            'hasEmail'  => !empty($employee->EmailId),
+            'hasKra'    => !empty($employee->kra),
+        ]);
 
         $employeeName = $this->sanitizeFilename($employee->fullname);
         $email = $employee->EmailId;
         $kraPin = $employee->kra;
 
-        // Generate PDF data
+        $pdfStart = microtime(true);
         $pdfData = $this->payslipService->generatePayslip($workNo, $month, $year);
+        Log::debug('[BulkPayslip] PDF generated by PayslipService', [
+            'workNo' => $workNo,
+            'bytes'  => strlen($pdfData),
+            'ms'     => round((microtime(true) - $pdfStart) * 1000),
+        ]);
 
-        // Create filename
+        if (empty($pdfData)) {
+            Log::error('[BulkPayslip] PayslipService returned empty PDF', ['workNo' => $workNo]);
+            throw new \Exception("PayslipService returned empty PDF for {$workNo}");
+        }
+
         $filename = "{$workNo}.pdf";
         $filePath = $this->savePath . $filename;
 
-        // Save unprotected PDF
-        file_put_contents($filePath, $pdfData);
+        if (file_put_contents($filePath, $pdfData) === false) {
+            Log::error('[BulkPayslip] Failed to write PDF', ['path' => $filePath]);
+            throw new \Exception("Failed to write PDF: {$filePath}");
+        }
+        Log::debug('[BulkPayslip] Unprotected PDF written', ['path' => $filePath]);
 
-        if (!empty($kraPin)) {
-    $protectedFilePath = $this->savePath . "Protected_{$filename}";
-    $this->protectPdfWithPassword($filePath, $protectedFilePath, $kraPin);
-    $result['protected_filepath'] = $protectedFilePath;
-    
-    // Replace the unprotected file with protected version
-    // so ZIP picks up the protected one
-    copy($protectedFilePath, $filePath);
-    
-    // Clean up the separate protected copy
-    unlink($protectedFilePath);
-}
-
+        // Build the result FIRST so protected_filepath can be attached
         $result = [
-            'filepath' => $filePath,
-            'filename' => $filename,
-            'employee_name' => $employee->fullname,
-            'email' => $email,
-            'can_email' => !empty($email) && !empty($kraPin),
-            'emailed' => false
+            'filepath'             => $filePath,
+            'filename'             => $filename,
+            'employee_name'        => $employee->fullname,
+            'email'                => $email,
+            'can_email'            => !empty($email) && !empty($kraPin),
+            'emailed'              => false,
+            'protected_filepath'   => null,
         ];
 
-        // Create password-protected version if needed for email
-        if ($needsProtection && !empty($kraPin)) {
-            $protectedFilePath = $this->savePath . "Protected_{$filename}";
-            $this->protectPdfWithPassword($filePath, $protectedFilePath, $kraPin);
-            $result['protected_filepath'] = $protectedFilePath;
+        // Always protect if KRA PIN is present (replaces the file in place).
+        // Also handles the email-protection case, so we only need one call.
+        if (!empty($kraPin) && ($needsProtection || true)) {
+            // NOTE: originally protected both unconditionally & for email. We
+            // consolidate into one pass to avoid duplicate work + file state.
+            try {
+                $protectedFilePath = $this->savePath . "Protected_{$filename}";
+
+                Log::debug('[BulkPayslip] Protecting PDF', [
+                    'workNo' => $workNo,
+                    'from'   => $filePath,
+                    'to'     => $protectedFilePath,
+                ]);
+
+                $this->protectPdfWithPassword($filePath, $protectedFilePath, $kraPin);
+
+                if (!file_exists($protectedFilePath)) {
+                    Log::error('[BulkPayslip] Protected file was not created', [
+                        'path' => $protectedFilePath,
+                    ]);
+                    throw new \Exception("Protected file not created for {$workNo}");
+                }
+
+                // Keep a copy for emailing if needed
+                if ($needsProtection) {
+                    $result['protected_filepath'] = $protectedFilePath;
+                }
+
+                // Overwrite the working file with the protected version
+                if (!copy($protectedFilePath, $filePath)) {
+                    Log::error('[BulkPayslip] Failed to copy protected -> working', [
+                        'from' => $protectedFilePath, 'to' => $filePath,
+                    ]);
+                    throw new \Exception("Failed to copy protected PDF for {$workNo}");
+                }
+
+                // If not emailing, delete the temp protected file
+                if (!$needsProtection && file_exists($protectedFilePath)) {
+                    unlink($protectedFilePath);
+                    Log::debug('[BulkPayslip] Temp protected file removed', ['path' => $protectedFilePath]);
+                }
+
+                Log::debug('[BulkPayslip] PDF protected OK', ['workNo' => $workNo]);
+            } catch (\Throwable $e) {
+                Log::error('[BulkPayslip] PDF protection FAILED', [
+                    'workNo' => $workNo,
+                    'error'  => $e->getMessage(),
+                ]);
+                throw $e;
+            }
+        } elseif (empty($kraPin)) {
+            Log::warning('[BulkPayslip] No KRA PIN — PDF will NOT be password protected', [
+                'workNo' => $workNo,
+            ]);
         }
+
+        Log::debug('[BulkPayslip] generateSinglePayslip DONE', [
+            'workNo' => $workNo,
+            'result' => [
+                'filepath'           => $result['filepath'],
+                'can_email'          => $result['can_email'],
+                'protected_filepath' => $result['protected_filepath'],
+            ],
+        ]);
 
         return $result;
     }
-
     /**
      * Protect PDF with password using FPDI
      */
